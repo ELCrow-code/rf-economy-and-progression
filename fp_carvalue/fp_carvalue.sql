@@ -1,0 +1,7 @@
+-- FiveM Project 2026-12-04: fp_carvalue creates these tables itself on start (CREATE TABLE IF NOT EXISTS).
+-- This file is for reference only; you do not need to import it.
+-- fp_vehicle_ledger  one row per owned car plate: purchase_paid, upgrades_spent, repairs_spent, origin, estimated
+-- fp_vehicle_spend   every recorded payment (purchase / finance payment / upgrade / repair / backfill)
+-- fp_carvalue_meta   one-time backfill flag (backfill_v1)
+-- fp_forfeitures     police forfeiture cases
+-- It also adds penal code 'P.C. 99001' Vehicle Forfeiture - Vehicle Used in a Felony to mdt_penal_codes (INSERT IGNORE).

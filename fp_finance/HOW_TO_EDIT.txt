@@ -1,0 +1,65 @@
+How to edit the Bank phone app and the /loans menu
+==================================================
+
+You can change numbers (interest, down payment, payment interval, credit
+limits) in:
+
+    resources/[fp]/fp_finance/config.lua
+
+That file has comments explaining every setting. After you save it, type
+this in the txAdmin Live Console (or Restart the server):
+
+    restart fp_finance
+
+The Bank app on the phone and the /loans menu will both use the new
+numbers for NEW loans. Loans players already have keep their original
+payment amounts.
+
+
+Commands (these all open the same loans / credit menu)
+------------------------------------------------------
+    /loans
+    /loan
+    /credit
+    /bank
+
+The Bank app on the phone shows the same account, plus a slightly nicer
+layout. Open the phone (M, or /phone) and tap Bank.
+
+
+If you change how payments work
+-------------------------------
+All payment logic lives in:
+
+    resources/[fp]/fp_finance/server/main.lua
+
+The phone app does not take money itself. It asks fp_finance to do it,
+so you should not need to edit the phone app for payment rules.
+
+
+If you only want to change Bank app colors or labels
+----------------------------------------------------
+The easy place is the source on the machine that builds the app
+(look for backgroundColor in npwd.config.ts, and the teal color in
+src/App.tsx). After you change those, someone has to rebuild:
+
+    cd npwd_fp_bank
+    pnpm install
+    pnpm build
+
+Then copy the new web/dist folder onto the server and run:
+
+    ensure npwd_fp_bank
+    restart npwd
+
+Do not rename the resource folder. The phone looks it up by the name
+npwd_fp_bank. The apps list in resources/[npwd]/npwd/config.json must
+keep "npwd_fp_bank" in the "apps" array, and npwd_fp_bank must start
+BEFORE npwd (it already does, because it sits in [npwd-apps]).
+
+
+What you should not do
+----------------------
+- Do not delete or hide the PDM finance desk, house Finance button, or
+  LS Customs "Finance it?" dialog. This app only displays them.
+- Do not edit the minified files inside web/dist by hand.
