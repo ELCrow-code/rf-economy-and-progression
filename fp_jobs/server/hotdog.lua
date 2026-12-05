@@ -210,16 +210,105 @@ end)
 
 lib.callback.register('fp_jobs:hotdog:unloadVehicle', function(src, vehNetId)
     local r = rentals[src]
-    if not r or not r.vehNetId then return false, 'The stand is not in a vehicle.' end
+    if not r then return false, 'You have no stand out.' end
+    if not r.vehNetId then return false, 'The stand is not in a vehicle.' end
     if type(vehNetId) == 'number' and vehNetId ~= 0 and r.vehNetId ~= vehNetId then
-        return false, 'That is not the vehicle carrying your stand.'
+        local coords = standCoords(r)
+        if not coords or distanceTo(src, coords) > 20.0 then
+            return false, 'That is not the vehicle carrying your stand.'
+        end
     end
-    local coords = standCoords(r)
-    if coords and distanceTo(src, coords) > 8.0 then
+    local ped = GetPlayerPed(src)
+    local pedCoords = ped ~= 0 and GetEntityCoords(ped) or nil
+    local close = false
+    local coords, standEnt = standCoords(r)
+    if coords and distanceTo(src, coords) <= 15.0 then close = true end
+    local function nearEnt(netId)
+        if type(netId) ~= 'number' or netId == 0 or not pedCoords then return false end
+        local ent = NetworkGetEntityFromNetworkId(netId)
+        return ent and ent ~= 0 and #(GetEntityCoords(ent) - pedCoords) <= 15.0
+    end
+    if nearEnt(r.vehNetId) or nearEnt(vehNetId) then close = true end
+    if coords and not close then
         return false, 'Get closer to the vehicle.'
     end
     clearVehicleState(r)
     return true
+end)
+
+-- FiveM Project: rescue a stuck, wedged, or missing stand (2026-12-05).
+-- forceRecover deletes a stand the client can no longer see and refunds the deposit.
+lib.callback.register('fp_jobs:hotdog:unstick', function(src, forceRecover)
+    local player = getPlayer(src)
+    local r = rentals[src]
+    if not r then return false, 'You have no stand out.' end
+    r.selling = false
+    clearVehicleState(r)
+    local coords, entity = standCoords(r)
+    if entity and not forceRecover then
+        return true, { netId = r.netId, stock = r.stock }
+    end
+    deleteStand(r)
+    rentals[src] = nil
+    if player then
+        player.Functions.AddMoney('cash', cfg.deposit, 'hotdog-stand-deposit-refund')
+    end
+    return true, {
+        gone = true,
+        message = ('Your stand was gone. The $%d deposit was refunded. You can rent again at the depot.'):format(cfg.deposit),
+    }
+end)
+
+lib.addCommand('unloadstand', {
+    help = 'Unstick your hotdog stand and place it on the ground next to you',
+}, function(src)
+    TriggerClientEvent('fp_jobs:hotdog:unstick', src)
+end)
+
+lib.addCommand('adminunloadstand', {
+    help = "Admin: unstick a player's hotdog stand, or the nearest stand if no id is given",
+    restricted = 'group.admin',
+    params = {
+        { name = 'id', type = 'playerId', help = 'Vendor server ID (optional)', optional = true },
+    },
+}, function(src, args)
+    if args.id then
+        if not rentals[args.id] then
+            return exports.qbx_core:Notify(src, 'That player has no stand out.', 'error')
+        end
+        TriggerClientEvent('fp_jobs:hotdog:unstick', args.id)
+        exports.qbx_core:Notify(src, 'Told that player to unstick their stand.', 'success')
+        if args.id ~= src then
+            exports.qbx_core:Notify(args.id, 'An admin is unsticking your hotdog stand.', 'inform')
+        end
+        return
+    end
+    if rentals[src] then
+        TriggerClientEvent('fp_jobs:hotdog:unstick', src)
+        return
+    end
+    local ped = GetPlayerPed(src)
+    if ped == 0 then return end
+    local origin = GetEntityCoords(ped)
+    local bestSrc, bestDist
+    for s, r in pairs(rentals) do
+        local coords = standCoords(r)
+        if coords then
+            local d = #(coords - origin)
+            if d <= 40.0 and (not bestDist or d < bestDist) then
+                bestSrc, bestDist = s, d
+            end
+        end
+    end
+    if bestSrc then
+        TriggerClientEvent('fp_jobs:hotdog:unstick', bestSrc)
+        exports.qbx_core:Notify(src, ('Unstuck player %d\'s stand.'):format(bestSrc), 'success')
+        if bestSrc ~= src then
+            exports.qbx_core:Notify(bestSrc, 'An admin unstuck your hotdog stand.', 'inform')
+        end
+        return
+    end
+    TriggerClientEvent('fp_jobs:hotdog:adminUnstickNearest', src)
 end)
 
 lib.callback.register('fp_jobs:hotdog:vehicleLost', function(src)

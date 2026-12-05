@@ -6,17 +6,14 @@ local selling = false
 local stock = 0
 local customer = nil
 local loadedVeh = nil   -- FiveM Project: vehicle the stand is loaded into
-local endCustomer
+local endCustomer, resetLocal
 
 local function notify(msg, kind) exports.qbx_core:Notify(msg, kind or 'inform') end
 local function isVendor() return FpJob().name == cfg.job end
 
-local function placeStandOnGround()
-    if not stand or not DoesEntityExist(stand) then return end
-    DetachEntity(stand, true, true)
-    PlaceObjectOnGroundProperly(stand)
-    FreezeEntityPosition(stand, true)
-end
+-- FiveM Project: placement helpers. Forward-declared so parking after a push
+-- never freezes the stand on top of a vehicle (2026-12-05).
+local placeStandSafely, placeStandOnGround, findWedgedVehicle
 
 local function stopPushing()
     if not pushing then return end
@@ -35,6 +32,111 @@ local function getControl(entity)
         tries = tries + 1
     end
     return NetworkHasControlOfEntity(entity)
+end
+
+-- FiveM Project: true if a world position sits in or on a vehicle's bounding box.
+local function isOverVehicle(pos, veh)
+    if not veh or not DoesEntityExist(veh) or not pos then return false end
+    local vmin, vmax = GetModelDimensions(GetEntityModel(veh))
+    local localPos = GetOffsetFromEntityGivenWorldCoords(veh, pos.x, pos.y, pos.z)
+    return localPos.x >= (vmin.x - 0.35) and localPos.x <= (vmax.x + 0.35)
+        and localPos.y >= (vmin.y - 0.35) and localPos.y <= (vmax.y + 0.35)
+        and localPos.z >= (vmin.z - 0.4) and localPos.z <= (vmax.z + 1.5)
+end
+
+local function nearbyVehicleUnder(pos, ignoreVeh)
+    for _, veh in ipairs(GetGamePool('CVehicle')) do
+        if veh ~= ignoreVeh and DoesEntityExist(veh) and #(GetEntityCoords(veh) - pos) < 8.0 then
+            if isOverVehicle(pos, veh) then return veh end
+        end
+    end
+end
+
+function findWedgedVehicle(standEnt)
+    if not standEnt or not DoesEntityExist(standEnt) then return end
+    if IsEntityAttached(standEnt) then
+        local att = GetEntityAttachedTo(standEnt)
+        if att and att ~= 0 and GetEntityType(att) == 2 then return att end
+    end
+    local pos = GetEntityCoords(standEnt)
+    local best, bestDist
+    for _, veh in ipairs(GetGamePool('CVehicle')) do
+        if DoesEntityExist(veh) then
+            local d = #(GetEntityCoords(veh) - pos)
+            if d < 8.0 and (IsEntityTouchingEntity(standEnt, veh) or isOverVehicle(pos, veh)) then
+                if not bestDist or d < bestDist then
+                    best, bestDist = veh, d
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function pickDropCoords(veh)
+    local candidates = {}
+    if veh and DoesEntityExist(veh) then
+        local minDim, maxDim = GetModelDimensions(GetEntityModel(veh))
+        local heading = GetEntityHeading(veh)
+        candidates[#candidates + 1] = { pos = GetOffsetFromEntityInWorldCoords(veh, 0.0, minDim.y - 1.8, 0.0), heading = heading }
+        candidates[#candidates + 1] = { pos = GetOffsetFromEntityInWorldCoords(veh, minDim.x - 1.5, 0.0, 0.0), heading = heading }
+        candidates[#candidates + 1] = { pos = GetOffsetFromEntityInWorldCoords(veh, maxDim.x + 1.5, 0.0, 0.0), heading = heading }
+        candidates[#candidates + 1] = { pos = GetOffsetFromEntityInWorldCoords(veh, 0.0, maxDim.y + 1.8, 0.0), heading = heading }
+    end
+    local ped = cache.ped
+    local ph = GetEntityHeading(ped)
+    candidates[#candidates + 1] = { pos = GetOffsetFromEntityInWorldCoords(ped, 1.8, 0.4, 0.0), heading = ph }
+    candidates[#candidates + 1] = { pos = GetOffsetFromEntityInWorldCoords(ped, -1.8, 0.4, 0.0), heading = ph }
+    candidates[#candidates + 1] = { pos = GetOffsetFromEntityInWorldCoords(ped, 0.0, 2.2, 0.0), heading = ph }
+    candidates[#candidates + 1] = { pos = GetOffsetFromEntityInWorldCoords(ped, 0.0, -2.2, 0.0), heading = ph }
+    for _, c in ipairs(candidates) do
+        if not isOverVehicle(c.pos, veh) and not nearbyVehicleUnder(c.pos, veh) then
+            return c.pos, c.heading
+        end
+    end
+    return GetOffsetFromEntityInWorldCoords(cache.ped, 3.0, 0.0, 0.0), GetEntityHeading(cache.ped)
+end
+
+-- Place the stand on the ground beside the player or behind the vehicle, never on a car.
+function placeStandSafely(veh)
+    if not stand or not DoesEntityExist(stand) then return false end
+    getControl(stand)
+    DetachEntity(stand, true, true)
+    SetEntityCollision(stand, true, true)
+    FreezeEntityPosition(stand, false)
+    local pos, heading = pickDropCoords(veh)
+    SetEntityCoords(stand, pos.x, pos.y, pos.z + 0.4, false, false, false, false)
+    SetEntityHeading(stand, heading or 0.0)
+    PlaceObjectOnGroundProperly(stand)
+    local after = GetEntityCoords(stand)
+    local under = (veh and isOverVehicle(after, veh) and veh) or nearbyVehicleUnder(after, nil)
+    if under then
+        local pos2, heading2 = pickDropCoords(under)
+        SetEntityCoords(stand, pos2.x, pos2.y, pos2.z + 0.5, false, false, false, false)
+        SetEntityHeading(stand, heading2 or heading or 0.0)
+        PlaceObjectOnGroundProperly(stand)
+    end
+    FreezeEntityPosition(stand, true)
+    return true
+end
+
+function placeStandOnGround()
+    if not stand or not DoesEntityExist(stand) then return end
+    local veh
+    if loadedVeh and DoesEntityExist(loadedVeh) then
+        veh = loadedVeh
+    else
+        veh = findWedgedVehicle(stand) or nearbyVehicleUnder(GetEntityCoords(stand), nil)
+    end
+    placeStandSafely(veh)
+end
+
+local function standIsCarried()
+    if not stand or not DoesEntityExist(stand) then return false end
+    if loadedVeh and DoesEntityExist(loadedVeh) then return true end
+    if Entity(stand).state.fpHotdogVehicle then return true end
+    if IsEntityAttached(stand) and not pushing then return true end
+    return findWedgedVehicle(stand) ~= nil
 end
 
 -- FiveM Project: load the stand into a nearby pickup, van, or flatbed (2026-12-05).
@@ -128,28 +230,55 @@ local function loadStandIntoVehicle()
     notify('Stand loaded. Drive it, then hold Left Alt on the vehicle to unload.', 'success')
 end
 
+local function resolveStand(netId)
+    if stand and DoesEntityExist(stand) then return stand end
+    if type(netId) == 'number' then
+        local ent = NetToObj(netId)
+        if ent and ent ~= 0 and DoesEntityExist(ent) then
+            stand = ent
+            return stand
+        end
+    end
+    local myId = cache.serverId
+    for _, obj in ipairs(GetGamePool('CObject')) do
+        if GetEntityModel(obj) == cfg.standModel and Entity(obj).state.fpHotdogOwner == myId then
+            stand = obj
+            return stand
+        end
+    end
+end
+
 local function unloadStand(veh)
     veh = veh or loadedVeh
-    if not stand or not DoesEntityExist(stand) then return end
     if veh and DoesEntityExist(veh) and GetEntitySpeed(veh) > 1.5 then
         return notify('Stop the vehicle first.', 'error')
     end
+    if selling then
+        selling = false
+        lib.callback.await('fp_jobs:hotdog:setSelling', false, false)
+        endCustomer(true)
+    end
+    if pushing then
+        pushing = false
+        lib.hideTextUI()
+        ClearPedTasks(cache.ped)
+    end
     local vehNet = (veh and DoesEntityExist(veh)) and VehToNet(veh) or 0
+    -- Still unstick if the server has no load record (wedged / desynced stands).
     local ok, err = lib.callback.await('fp_jobs:hotdog:unloadVehicle', false, vehNet)
-    if not ok then return notify(err or 'Could not unload the stand.', 'error') end
-    if not getControl(stand) then
-        return notify('Could not grab the stand, try again.', 'error')
+    if not ok and err and err ~= 'The stand is not in a vehicle.' and err ~= 'You have no stand out.' then
+        return notify(err, 'error')
     end
-    DetachEntity(stand, true, true)
-    SetEntityCollision(stand, true, true)
-    if veh and DoesEntityExist(veh) then
-        local minDim = GetModelDimensions(GetEntityModel(veh))
-        local pos = GetOffsetFromEntityInWorldCoords(veh, 0.0, minDim.y - 1.4, 0.0)
-        SetEntityCoords(stand, pos.x, pos.y, pos.z, false, false, false, false)
-        SetEntityHeading(stand, GetEntityHeading(veh))
+    if not resolveStand() then
+        local recovered, info = lib.callback.await('fp_jobs:hotdog:unstick', false, true)
+        if recovered and type(info) == 'table' and info.gone then
+            resetLocal()
+            return notify(info.message or 'Your stand was gone. Deposit refunded. You can rent again at the depot.', 'inform')
+        end
+        return notify('Could not find your stand. Try /unloadstand, or rent again if the deposit was refunded.', 'error')
     end
-    PlaceObjectOnGroundProperly(stand)
-    FreezeEntityPosition(stand, true)
+    getControl(stand)
+    placeStandSafely(veh or findWedgedVehicle(stand))
     loadedVeh = nil
     notify('Stand unloaded.', 'success')
 end
@@ -291,7 +420,7 @@ local function spawnStand()
     TriggerServerEvent('fp_jobs:hotdog:registerStand', ObjToNet(obj))
 end
 
-local function resetLocal()
+function resetLocal()
     stopPushing()
     selling = false
     endCustomer(true)
@@ -331,11 +460,11 @@ exports.ox_target:addModel(cfg.standModel, {
     {
         name = 'fp_hotdog_unload',
         icon = 'fas fa-box-open',
-        label = 'Unload the stand',
-        distance = 3.5,
-        canInteract = function(entity) return stand == entity and loadedVeh ~= nil and DoesEntityExist(loadedVeh) end,
+        label = 'Unload the hotdog stand',
+        distance = 5.0,
+        canInteract = function(entity) return stand == entity and standIsCarried() end,
         onSelect = function()
-            unloadStand(loadedVeh)
+            unloadStand(loadedVeh or findWedgedVehicle(stand))
         end,
     },
     {
@@ -407,16 +536,20 @@ exports.ox_target:addModel(cfg.standModel, {
     },
 })
 
--- unload from the vehicle itself (owner only)
+-- unload from the vehicle itself (owner only, including a wedged / clipped stand)
 exports.ox_target:addGlobalVehicle({
     {
         name = 'fp_hotdog_unload_veh',
         icon = 'fas fa-box-open',
         label = 'Unload the hotdog stand',
-        distance = 3.5,
+        distance = 5.0,
         canInteract = function(entity)
+            if not stand or not DoesEntityExist(stand) then return false end
+            if loadedVeh == entity then return true end
+            if IsEntityAttachedToEntity(stand, entity) then return true end
             local standNet = Entity(entity).state.fpHotdogStand
-            return stand ~= nil and standNet ~= nil and DoesEntityExist(stand) and ObjToNet(stand) == standNet
+            if standNet and NetworkGetNetworkIdFromEntity(stand) == standNet then return true end
+            return findWedgedVehicle(stand) == entity
         end,
         onSelect = function(data)
             unloadStand(data.entity)
@@ -441,10 +574,7 @@ CreateThread(function()
                     end
                 elseif NetworkHasControlOfEntity(stand) then
                     lib.callback.await('fp_jobs:hotdog:vehicleLost', false)
-                    DetachEntity(stand, true, true)
-                    SetEntityCollision(stand, true, true)
-                    PlaceObjectOnGroundProperly(stand)
-                    FreezeEntityPosition(stand, true)
+                    placeStandSafely(nil)
                     loadedVeh = nil
                     notify('The vehicle is gone. Your stand was placed on the ground.', 'error')
                 end
@@ -467,7 +597,7 @@ FpPedPoint('hotdog_depot', cfg.depotModel, cfg.depotPed, {
             local ok, err = lib.callback.await('fp_jobs:hotdog:rent', false)
             if not ok then return notify(err or 'Could not rent a stand.', 'error') end
             spawnStand()
-            notify('Your stand is out front. Hold Left Alt on it to push it, load it into a pickup or van, cook, and open for business.', 'success')
+            notify('Your stand is out front. Hold Left Alt on it to push, load, cook, or open for business. If it gets stuck on a car, type /unloadstand.', 'success')
         end,
     },
     {
@@ -501,6 +631,90 @@ FpPedPoint('hotdog_depot', cfg.depotModel, cfg.depotPed, {
 
 CreateThread(function()
     FpBlip(cfg.depotPed, 52, 5, 'Hotdog Stand Rental')
+end)
+
+-- FiveM Project: unstick a loaded, attached, or merely wedged stand, or recover a missing one (2026-12-05).
+local stuckHintAt = 0
+
+local function unstickStand()
+    if selling then
+        selling = false
+        lib.callback.await('fp_jobs:hotdog:setSelling', false, false)
+        endCustomer(true)
+    end
+    if pushing then
+        pushing = false
+        lib.hideTextUI()
+        ClearPedTasks(cache.ped)
+    end
+    local ok, info = lib.callback.await('fp_jobs:hotdog:unstick', false)
+    if not ok then
+        return notify((type(info) == 'string' and info) or 'You have no stand to unstick.', 'error')
+    end
+    if type(info) == 'table' and info.gone then
+        resetLocal()
+        return notify(info.message or 'Your stand was gone. Deposit refunded. You can rent again at the depot.', 'inform')
+    end
+    local netId = type(info) == 'table' and info.netId or nil
+    if not resolveStand(netId) then
+        local recovered, info2 = lib.callback.await('fp_jobs:hotdog:unstick', false, true)
+        if recovered and type(info2) == 'table' and info2.gone then
+            resetLocal()
+            return notify(info2.message or 'Your stand was gone. Deposit refunded. You can rent again at the depot.', 'inform')
+        end
+        return notify('Could not find your stand.', 'error')
+    end
+    local veh = loadedVeh
+    if not (veh and DoesEntityExist(veh)) then
+        veh = findWedgedVehicle(stand)
+    end
+    if veh and DoesEntityExist(veh) and GetEntitySpeed(veh) > 5.0 then
+        return notify('Stop the vehicle first, then type /unloadstand again.', 'error')
+    end
+    getControl(stand)
+    placeStandSafely(veh)
+    loadedVeh = nil
+    notify('Stand placed on the ground next to you.', 'success')
+end
+
+RegisterNetEvent('fp_jobs:hotdog:unstick', function()
+    unstickStand()
+end)
+
+-- Admin fallback for an orphaned stand that is not in a rental record.
+RegisterNetEvent('fp_jobs:hotdog:adminUnstickNearest', function()
+    local origin = GetEntityCoords(cache.ped)
+    local best, bestDist
+    for _, obj in ipairs(GetGamePool('CObject')) do
+        if GetEntityModel(obj) == cfg.standModel then
+            local d = #(GetEntityCoords(obj) - origin)
+            if d <= 30.0 and (not bestDist or d < bestDist) then
+                best, bestDist = obj, d
+            end
+        end
+    end
+    if not best then return notify('No hotdog stand nearby.', 'error') end
+    local saved = stand
+    stand = best
+    getControl(best)
+    placeStandSafely(findWedgedVehicle(best))
+    stand = saved
+    notify('That stand was placed on the ground.', 'success')
+end)
+
+CreateThread(function()
+    while true do
+        Wait(4000)
+        if stand and DoesEntityExist(stand) and not pushing and standIsCarried() then
+            local now = GetGameTimer()
+            if now - stuckHintAt > 30000 then
+                stuckHintAt = now
+                if not (loadedVeh and DoesEntityExist(loadedVeh) and Entity(stand).state.fpHotdogVehicle) then
+                    notify('Your stand looks stuck. Hold Left Alt on the vehicle or type /unloadstand.', 'inform')
+                end
+            end
+        end
+    end
 end)
 
 AddEventHandler('onResourceStop', function(resource)
