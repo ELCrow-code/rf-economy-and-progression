@@ -310,20 +310,99 @@ local function startPushing()
     end)
 end
 
-function endCustomer(walkAway)
-    if customer and DoesEntityExist(customer) then
-        exports.ox_target:removeLocalEntity(customer, 'fp_hotdog_serve')
-        if walkAway then
-            ClearPedTasks(customer)
-            TaskWanderStandard(customer, 10.0, 10)
-        end
-        SetPedAsNoLongerNeeded(customer)
+-- FiveM Project: customers walk away after being served or dismissed, then get cleaned up (2026-12-05).
+local usedCustomers = {}
+
+local function pruneUsedCustomers()
+    for ped in pairs(usedCustomers) do
+        if not DoesEntityExist(ped) then usedCustomers[ped] = nil end
     end
+end
+
+local function dismissCustomerPed(ped)
+    if not ped or ped == 0 or not DoesEntityExist(ped) then return end
+    usedCustomers[ped] = true
+    pcall(function()
+        exports.ox_target:removeLocalEntity(ped, 'fp_hotdog_serve')
+    end)
+    SetBlockingOfNonTemporaryEvents(ped, false)
+    SetPedKeepTask(ped, false)
+    ClearPedTasks(ped)
+    local pos = GetEntityCoords(ped)
+    local from = pos
+    if stand and DoesEntityExist(stand) then
+        from = GetEntityCoords(stand)
+    else
+        from = GetEntityCoords(cache.ped)
+    end
+    local dx, dy = pos.x - from.x, pos.y - from.y
+    if (dx * dx + dy * dy) < 0.25 then
+        local heading = math.rad(GetEntityHeading(ped))
+        dx, dy = -math.sin(heading), math.cos(heading)
+    end
+    local mag = math.sqrt(dx * dx + dy * dy)
+    if mag < 0.1 then
+        dx, dy, mag = 1.0, 0.0, 1.0
+    end
+    dx, dy = dx / mag, dy / mag
+    local dist = 30.0 + math.random() * 20.0
+    local destX = pos.x + dx * dist + (math.random() - 0.5) * 8.0
+    local destY = pos.y + dy * dist + (math.random() - 0.5) * 8.0
+    TaskGoToCoordAnyMeans(ped, destX, destY, pos.z, 1.15, 0, false, 786603, 0.0)
+    SetPedAsNoLongerNeeded(ped)
+    SetEntityAsNoLongerNeeded(ped)
+    CreateThread(function()
+        local started = GetGameTimer()
+        local playerStart = GetEntityCoords(cache.ped)
+        while DoesEntityExist(ped) do
+            Wait(1000)
+            local now = GetGameTimer() - started
+            local pedPos = GetEntityCoords(ped)
+            local playerPos = GetEntityCoords(cache.ped)
+            local distPlayer = #(pedPos - playerPos)
+            local playerMovedOn = #(playerPos - playerStart) > 20.0
+            if now >= 4000 and distPlayer < 15.0 and GetEntitySpeed(ped) < 0.2 then
+                SetBlockingOfNonTemporaryEvents(ped, false)
+                ClearPedTasks(ped)
+                TaskWanderStandard(ped, 10.0, 10)
+            end
+            if distPlayer > 45.0 then
+                SetPedAsNoLongerNeeded(ped)
+                SetEntityAsNoLongerNeeded(ped)
+                break
+            end
+            -- Still nearby after a short wait, or the vendor has moved on: delete them.
+            if (now >= 12000 and distPlayer < 18.0) or (playerMovedOn and now >= 6000) or now >= 25000 then
+                SetPedAsNoLongerNeeded(ped)
+                SetEntityAsNoLongerNeeded(ped)
+                SetEntityAsMissionEntity(ped, true, true)
+                DeletePed(ped)
+                if DoesEntityExist(ped) then DeleteEntity(ped) end
+                break
+            end
+        end
+        usedCustomers[ped] = nil
+    end)
+end
+
+function endCustomer(walkAway)
+    local ped = customer
     customer = nil
+    if ped and ped ~= 0 and DoesEntityExist(ped) then
+        -- Always send them away; walkAway is kept so existing call sites still work.
+        if walkAway == false then
+            usedCustomers[ped] = true
+        end
+        dismissCustomerPed(ped)
+    end
 end
 
 local function serveCustomer()
-    if not customer then return end
+    local ped = customer
+    if not ped or usedCustomers[ped] then
+        if customer == ped then endCustomer(true) end
+        return
+    end
     if lib.progressCircle({
         label = 'Serving a hotdog...',
         duration = 2500,
@@ -335,19 +414,26 @@ local function serveCustomer()
         local ok, price, left = lib.callback.await('fp_jobs:hotdog:sellNpc', false)
         if ok then
             stock = left
+            usedCustomers[ped] = true
             notify(('Sold a hotdog for $%d. %d left.'):format(price, left), 'success')
         elseif price then
             notify(price, 'error')
         end
     end
-    endCustomer(true)
+    if customer == ped then
+        endCustomer(true)
+    elseif ped and DoesEntityExist(ped) then
+        dismissCustomerPed(ped)
+    end
 end
 
 local function findCustomer(origin)
+    pruneUsedCustomers()
     local best, bestDist
     for _, ped in ipairs(GetGamePool('CPed')) do
         if ped ~= cache.ped and not IsPedAPlayer(ped) and IsPedHuman(ped) and not IsPedInAnyVehicle(ped, false)
-            and not IsPedDeadOrDying(ped, true) and not IsEntityAMissionEntity(ped) and GetPedType(ped) ~= 28 then
+            and not IsPedDeadOrDying(ped, true) and not IsEntityAMissionEntity(ped) and GetPedType(ped) ~= 28
+            and not usedCustomers[ped] then
             local d = #(GetEntityCoords(ped) - origin)
             if d > 6.0 and d < 45.0 and (not bestDist or d < bestDist) then
                 best, bestDist = ped, d
@@ -361,17 +447,22 @@ local function sellingLoop()
     CreateThread(function()
         while selling do
             Wait(math.random(cfg.customerEvery.min, cfg.customerEvery.max) * 1000)
-            if not selling then break end
-            if not stand or not DoesEntityExist(stand) then break end
+            if not selling or not stand or not DoesEntityExist(stand) then
+                if customer then endCustomer(true) end
+                break
+            end
             local standPos = GetEntityCoords(stand)
             if #(GetEntityCoords(cache.ped) - standPos) > 15.0 then
+                if customer then endCustomer(true) end
                 notify('Customers only come while you are at your stand.', 'error')
             elseif stock < 1 then
+                if customer then endCustomer(true) end
                 notify('A customer walked off. Cook more hotdogs.', 'error')
             elseif not customer then
                 local ped = findCustomer(standPos)
                 if ped then
                     customer = ped
+                    usedCustomers[ped] = nil
                     SetEntityAsMissionEntity(ped, true, true)
                     SetBlockingOfNonTemporaryEvents(ped, true)
                     TaskGoToCoordAnyMeans(ped, standPos.x, standPos.y, standPos.z, 1.0, 0, false, 786603, 0.0)
@@ -381,23 +472,26 @@ local function sellingLoop()
                             icon = 'fas fa-hotdog',
                             label = 'Sell a hotdog',
                             distance = 3.0,
-                            canInteract = function() return selling and stock > 0 end,
+                            canInteract = function()
+                                return selling and stock > 0 and customer == ped and not usedCustomers[ped]
+                            end,
                             onSelect = serveCustomer,
                         }
                     })
                     notify('A customer is coming to your stand.', 'inform')
                     local waited = 0
-                    while customer == ped and waited < 45 do
+                    while selling and customer == ped and waited < 45 do
                         Wait(1000)
                         waited = waited + 1
                         if DoesEntityExist(ped) and #(GetEntityCoords(ped) - standPos) < 2.5 then
-                            TaskTurnPedToFaceEntity(ped, cache.ped, -1)
+                            TaskTurnPedToFaceEntity(ped, cache.ped, 2000)
                         end
                     end
                     if customer == ped then endCustomer(true) end
                 end
             end
         end
+        if customer then endCustomer(true) end
     end)
 end
 
@@ -719,6 +813,7 @@ end)
 
 AddEventHandler('onResourceStop', function(resource)
     if resource ~= GetCurrentResourceName() then return end
+    if customer then endCustomer(true) end
     if pushing then ClearPedTasks(cache.ped) end
     lib.hideTextUI()
 end)
