@@ -1,6 +1,6 @@
 # Rank & File: economy, loans and progression
 
-Shared loan system (houses, car repairs, property sales), car value tracking and police forfeiture, plus the XP / level / perk systems.
+Shared loan system (houses, car repairs, property sales), car value tracking and police forfeiture, the XP / level / perk systems, and custom job pieces including the hotdog stand job.
 
 Part of the Rank & File ("The Nest") FiveM server, built on Qbox. Lua 5.4 resources using ox_lib, ox_inventory, ox_target, oxmysql and qbx_core.
 
@@ -11,6 +11,7 @@ Part of the Rank & File ("The Nest") FiveM server, built on Qbox. Lua 5.4 resour
 | `fp_progression` | Rank & File: one progression system (Wheelman, Outdoors, Hustler, Lawman) built on sd-levels | `/progressgive`, `/progressinfo`, `/progressset` | `ox_lib`, `oxmysql`, `qbx_core`, `sd-levels` |
 | `fp_leveling` | Players earn XP for police, EMS and gang work, and are promoted automatically | `/givexp`, `/xp` | `ox_lib`, `oxmysql`, `qbx_core` |
 | `fp_perks` | Rank & File: modest level-gated perks (GTA skill stats, sprint and swim speed, carry weight) | - | `fp_progression`, `ox_inventory`, `ox_lib`, `qbx_core` |
+| `fp_jobs` | Custom jobs: hotdog stand (push, or load into a pickup / van / flatbed), courthouse law desk, car dealer desk, vineyard wine buyer | - | `ox_lib`, `ox_inventory`, `ox_target`, `qbx_core` |
 
 ## Install
 

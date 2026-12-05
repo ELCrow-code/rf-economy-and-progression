@@ -1,0 +1,510 @@
+-- FiveM Project: hotdog stand job (client)
+local cfg = Config.Hotdog
+local stand = nil       -- local entity handle of my stand
+local pushing = false
+local selling = false
+local stock = 0
+local customer = nil
+local loadedVeh = nil   -- FiveM Project: vehicle the stand is loaded into
+local endCustomer
+
+local function notify(msg, kind) exports.qbx_core:Notify(msg, kind or 'inform') end
+local function isVendor() return FpJob().name == cfg.job end
+
+local function placeStandOnGround()
+    if not stand or not DoesEntityExist(stand) then return end
+    DetachEntity(stand, true, true)
+    PlaceObjectOnGroundProperly(stand)
+    FreezeEntityPosition(stand, true)
+end
+
+local function stopPushing()
+    if not pushing then return end
+    pushing = false
+    lib.hideTextUI()
+    ClearPedTasks(cache.ped)
+    placeStandOnGround()
+end
+
+local function getControl(entity)
+    local tries = 0
+    NetworkRequestControlOfEntity(entity)
+    while not NetworkHasControlOfEntity(entity) and tries < 30 do
+        Wait(50)
+        NetworkRequestControlOfEntity(entity)
+        tries = tries + 1
+    end
+    return NetworkHasControlOfEntity(entity)
+end
+
+-- FiveM Project: load the stand into a nearby pickup, van, or flatbed (2026-12-05).
+local function getLoadAttach(vehicle)
+    local model = GetEntityModel(vehicle)
+    local custom = cfg.loadOffsets and cfg.loadOffsets[model]
+    if custom and custom.pos then
+        return custom.pos, custom.rot or vec3(0.0, 0.0, 0.0)
+    end
+    local minDim = GetModelDimensions(model)
+    local class = GetVehicleClass(vehicle)
+    local z = 0.80
+    if class == 12 then
+        z = 0.42
+    elseif class == 10 or class == 20 then
+        z = 1.18
+    elseif class == 9 then
+        z = 0.90
+    elseif class == 11 then
+        z = 0.80
+    elseif class == 4 then
+        z = 0.72
+    end
+    local y = minDim.y + 1.20
+    if y > -0.20 then y = minDim.y + 0.85 end
+    return vec3(0.0, y, z), vec3(0.0, 0.0, 0.0)
+end
+
+local function attachStandToVehicle(standEnt, veh)
+    local pos, rot = getLoadAttach(veh)
+    FreezeEntityPosition(standEnt, false)
+    SetEntityCollision(standEnt, false, false)
+    AttachEntityToEntity(standEnt, veh, 0, pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, false, false, false, false, 2, true)
+end
+
+local function vehicleBigEnough(veh)
+    local minDim, maxDim = GetModelDimensions(GetEntityModel(veh))
+    return (maxDim.y - minDim.y) >= 4.0 and (maxDim.x - minDim.x) >= 1.6
+end
+
+local function canCarryIn(veh)
+    if not DoesEntityExist(veh) or IsEntityDead(veh) then return false end
+    local model = GetEntityModel(veh)
+    if not Config.IsHotdogCarryVehicle(model, GetVehicleClass(veh)) then return false end
+    if not cfg.carryModels[model] and not vehicleBigEnough(veh) then return false end
+    return true
+end
+
+local function findCarryVehicle(origin, maxDist)
+    local best, bestDist
+    for _, veh in ipairs(GetGamePool('CVehicle')) do
+        if canCarryIn(veh) and not Entity(veh).state.fpHotdogStand then
+            local minDim = GetModelDimensions(GetEntityModel(veh))
+            local rear = GetOffsetFromEntityInWorldCoords(veh, 0.0, minDim.y, 0.0)
+            local d = #(rear - origin)
+            local body = #(GetEntityCoords(veh) - origin)
+            if body < d then d = body end
+            if d <= maxDist and (not bestDist or d < bestDist) then
+                best, bestDist = veh, d
+            end
+        end
+    end
+    return best
+end
+
+local function loadStandIntoVehicle()
+    if not stand or not DoesEntityExist(stand) then return end
+    if loadedVeh and DoesEntityExist(loadedVeh) then
+        return notify('The stand is already in a vehicle.', 'error')
+    end
+    if selling then
+        selling = false
+        lib.callback.await('fp_jobs:hotdog:setSelling', false, false)
+        endCustomer(true)
+    end
+    if pushing then stopPushing() end
+    local veh = findCarryVehicle(GetEntityCoords(stand), cfg.carryDistance or 6.0)
+    if not veh then
+        return notify('Back a pickup, van, or flatbed up to the stand (within 6 m).', 'error')
+    end
+    if GetEntitySpeed(veh) > 1.5 then
+        return notify('Stop the vehicle first.', 'error')
+    end
+    if not getControl(stand) then
+        return notify('Could not grab the stand, try again.', 'error')
+    end
+    local ok, err = lib.callback.await('fp_jobs:hotdog:loadVehicle', false, ObjToNet(stand), VehToNet(veh))
+    if not ok then return notify(err or 'Could not load the stand.', 'error') end
+    attachStandToVehicle(stand, veh)
+    loadedVeh = veh
+    notify('Stand loaded. Drive it, then hold Left Alt on the vehicle to unload.', 'success')
+end
+
+local function unloadStand(veh)
+    veh = veh or loadedVeh
+    if not stand or not DoesEntityExist(stand) then return end
+    if veh and DoesEntityExist(veh) and GetEntitySpeed(veh) > 1.5 then
+        return notify('Stop the vehicle first.', 'error')
+    end
+    local vehNet = (veh and DoesEntityExist(veh)) and VehToNet(veh) or 0
+    local ok, err = lib.callback.await('fp_jobs:hotdog:unloadVehicle', false, vehNet)
+    if not ok then return notify(err or 'Could not unload the stand.', 'error') end
+    if not getControl(stand) then
+        return notify('Could not grab the stand, try again.', 'error')
+    end
+    DetachEntity(stand, true, true)
+    SetEntityCollision(stand, true, true)
+    if veh and DoesEntityExist(veh) then
+        local minDim = GetModelDimensions(GetEntityModel(veh))
+        local pos = GetOffsetFromEntityInWorldCoords(veh, 0.0, minDim.y - 1.4, 0.0)
+        SetEntityCoords(stand, pos.x, pos.y, pos.z, false, false, false, false)
+        SetEntityHeading(stand, GetEntityHeading(veh))
+    end
+    PlaceObjectOnGroundProperly(stand)
+    FreezeEntityPosition(stand, true)
+    loadedVeh = nil
+    notify('Stand unloaded.', 'success')
+end
+
+local function startPushing()
+    if not stand or not DoesEntityExist(stand) or pushing then return end
+    if loadedVeh and DoesEntityExist(loadedVeh) then notify('Unload the stand first.', 'error') return end
+    if selling then notify('Stop selling first.', 'error') return end
+    if not getControl(stand) then notify('Could not grab the stand, try again.', 'error') return end
+    FreezeEntityPosition(stand, false)
+    AttachEntityToEntity(stand, cache.ped, GetPedBoneIndex(cache.ped, 28422), -0.45, -1.2, -0.82, 180.0, 180.0, 270.0, false, false, false, false, 1, true)
+    lib.requestAnimDict('missfinale_c2ig_11', 5000)
+    TaskPlayAnim(cache.ped, 'missfinale_c2ig_11', 'pushcar_offcliff_f', 2.0, 2.0, -1, 49, 0, false, false, false)
+    pushing = true
+    lib.showTextUI('[G] Park the stand', { position = 'left-center' })
+    CreateThread(function()
+        while pushing do
+            if IsControlJustPressed(0, 47) or IsPedInAnyVehicle(cache.ped, false) or IsPedRagdoll(cache.ped) then
+                stopPushing()
+                break
+            end
+            if not IsEntityPlayingAnim(cache.ped, 'missfinale_c2ig_11', 'pushcar_offcliff_f', 3) then
+                TaskPlayAnim(cache.ped, 'missfinale_c2ig_11', 'pushcar_offcliff_f', 2.0, 2.0, -1, 49, 0, false, false, false)
+            end
+            DisableControlAction(0, 21, true) -- no sprinting with a cart
+            DisableControlAction(0, 22, true) -- no jumping
+            Wait(0)
+        end
+    end)
+end
+
+function endCustomer(walkAway)
+    if customer and DoesEntityExist(customer) then
+        exports.ox_target:removeLocalEntity(customer, 'fp_hotdog_serve')
+        if walkAway then
+            ClearPedTasks(customer)
+            TaskWanderStandard(customer, 10.0, 10)
+        end
+        SetPedAsNoLongerNeeded(customer)
+    end
+    customer = nil
+end
+
+local function serveCustomer()
+    if not customer then return end
+    if lib.progressCircle({
+        label = 'Serving a hotdog...',
+        duration = 2500,
+        position = 'bottom',
+        canCancel = true,
+        disable = { move = true, car = true, combat = true },
+        anim = { dict = 'mp_common', clip = 'givetake1_a' },
+    }) then
+        local ok, price, left = lib.callback.await('fp_jobs:hotdog:sellNpc', false)
+        if ok then
+            stock = left
+            notify(('Sold a hotdog for $%d. %d left.'):format(price, left), 'success')
+        elseif price then
+            notify(price, 'error')
+        end
+    end
+    endCustomer(true)
+end
+
+local function findCustomer(origin)
+    local best, bestDist
+    for _, ped in ipairs(GetGamePool('CPed')) do
+        if ped ~= cache.ped and not IsPedAPlayer(ped) and IsPedHuman(ped) and not IsPedInAnyVehicle(ped, false)
+            and not IsPedDeadOrDying(ped, true) and not IsEntityAMissionEntity(ped) and GetPedType(ped) ~= 28 then
+            local d = #(GetEntityCoords(ped) - origin)
+            if d > 6.0 and d < 45.0 and (not bestDist or d < bestDist) then
+                best, bestDist = ped, d
+            end
+        end
+    end
+    return best
+end
+
+local function sellingLoop()
+    CreateThread(function()
+        while selling do
+            Wait(math.random(cfg.customerEvery.min, cfg.customerEvery.max) * 1000)
+            if not selling then break end
+            if not stand or not DoesEntityExist(stand) then break end
+            local standPos = GetEntityCoords(stand)
+            if #(GetEntityCoords(cache.ped) - standPos) > 15.0 then
+                notify('Customers only come while you are at your stand.', 'error')
+            elseif stock < 1 then
+                notify('A customer walked off. Cook more hotdogs.', 'error')
+            elseif not customer then
+                local ped = findCustomer(standPos)
+                if ped then
+                    customer = ped
+                    SetEntityAsMissionEntity(ped, true, true)
+                    SetBlockingOfNonTemporaryEvents(ped, true)
+                    TaskGoToCoordAnyMeans(ped, standPos.x, standPos.y, standPos.z, 1.0, 0, false, 786603, 0.0)
+                    exports.ox_target:addLocalEntity(ped, {
+                        {
+                            name = 'fp_hotdog_serve',
+                            icon = 'fas fa-hotdog',
+                            label = 'Sell a hotdog',
+                            distance = 3.0,
+                            canInteract = function() return selling and stock > 0 end,
+                            onSelect = serveCustomer,
+                        }
+                    })
+                    notify('A customer is coming to your stand.', 'inform')
+                    local waited = 0
+                    while customer == ped and waited < 45 do
+                        Wait(1000)
+                        waited = waited + 1
+                        if DoesEntityExist(ped) and #(GetEntityCoords(ped) - standPos) < 2.5 then
+                            TaskTurnPedToFaceEntity(ped, cache.ped, -1)
+                        end
+                    end
+                    if customer == ped then endCustomer(true) end
+                end
+            end
+        end
+    end)
+end
+
+local function spawnStand()
+    lib.requestModel(cfg.standModel, 10000)
+    local s = cfg.standSpawn
+    local obj = CreateObject(cfg.standModel, s.x, s.y, s.z, true, true, false)
+    SetModelAsNoLongerNeeded(cfg.standModel)
+    SetEntityHeading(obj, s.w)
+    PlaceObjectOnGroundProperly(obj)
+    FreezeEntityPosition(obj, true)
+    SetEntityAsMissionEntity(obj, true, true)
+    local timeout = 0
+    while not NetworkGetEntityIsNetworked(obj) and timeout < 40 do
+        NetworkRegisterEntityAsNetworked(obj)
+        Wait(50)
+        timeout = timeout + 1
+    end
+    stand = obj
+    TriggerServerEvent('fp_jobs:hotdog:registerStand', ObjToNet(obj))
+end
+
+local function resetLocal()
+    stopPushing()
+    selling = false
+    endCustomer(true)
+    loadedVeh = nil
+    stand = nil
+    stock = 0
+end
+
+RegisterNetEvent('fp_jobs:hotdog:stock', function(value) stock = value end)
+RegisterNetEvent('fp_jobs:hotdog:reset', function()
+    resetLocal()
+    notify('Your hotdog stand was returned and your deposit refunded.', 'inform')
+end)
+
+local function isMyParkedStand(entity)
+    return stand == entity and not pushing and not (loadedVeh and DoesEntityExist(loadedVeh))
+end
+
+-- stand options (owner sees cook / push / sell / load, everyone else sees buy)
+exports.ox_target:addModel(cfg.standModel, {
+    {
+        name = 'fp_hotdog_push',
+        icon = 'fas fa-cart-shopping',
+        label = 'Push the stand',
+        distance = 2.0,
+        canInteract = function(entity) return isMyParkedStand(entity) end,
+        onSelect = startPushing,
+    },
+    {
+        name = 'fp_hotdog_load',
+        icon = 'fas fa-truck-pickup',
+        label = 'Load stand into nearby vehicle',
+        distance = 2.5,
+        canInteract = function(entity) return isMyParkedStand(entity) end,
+        onSelect = loadStandIntoVehicle,
+    },
+    {
+        name = 'fp_hotdog_unload',
+        icon = 'fas fa-box-open',
+        label = 'Unload the stand',
+        distance = 3.5,
+        canInteract = function(entity) return stand == entity and loadedVeh ~= nil and DoesEntityExist(loadedVeh) end,
+        onSelect = function()
+            unloadStand(loadedVeh)
+        end,
+    },
+    {
+        name = 'fp_hotdog_cook',
+        icon = 'fas fa-fire-burner',
+        label = ('Cook %d hotdogs ($%d)'):format(cfg.batchSize, cfg.batchCost),
+        distance = 2.0,
+        canInteract = function(entity) return isMyParkedStand(entity) end,
+        onSelect = function()
+            if lib.progressCircle({
+                label = 'Grilling hotdogs...',
+                duration = 6000,
+                position = 'bottom',
+                canCancel = true,
+                disable = { move = true, car = true, combat = true },
+                anim = { scenario = 'PROP_HUMAN_BBQ' },
+            }) then
+                local ok, result = lib.callback.await('fp_jobs:hotdog:cook', false)
+                if ok then
+                    stock = result
+                    notify(('Hotdogs ready. Stock: %d'):format(result), 'success')
+                else
+                    notify(result or 'Could not cook.', 'error')
+                end
+            end
+            ClearPedTasks(cache.ped)
+        end,
+    },
+    {
+        name = 'fp_hotdog_sell_on',
+        icon = 'fas fa-bullhorn',
+        label = 'Open for business (NPC customers)',
+        distance = 2.0,
+        canInteract = function(entity) return isMyParkedStand(entity) and not selling end,
+        onSelect = function()
+            selling = lib.callback.await('fp_jobs:hotdog:setSelling', false, true)
+            if selling then
+                notify('Open for business. Customers will walk up; hold Left Alt on them to sell.', 'success')
+                sellingLoop()
+            end
+        end,
+    },
+    {
+        name = 'fp_hotdog_sell_off',
+        icon = 'fas fa-store-slash',
+        label = 'Close the stand',
+        distance = 2.0,
+        canInteract = function(entity) return stand == entity and selling end,
+        onSelect = function()
+            selling = false
+            lib.callback.await('fp_jobs:hotdog:setSelling', false, false)
+            endCustomer(true)
+            notify('Stand closed.', 'inform')
+        end,
+    },
+    {
+        name = 'fp_hotdog_buy',
+        icon = 'fas fa-hotdog',
+        label = ('Buy a hotdog ($%d)'):format(cfg.playerPrice),
+        distance = 2.0,
+        canInteract = function(entity)
+            return stand ~= entity and Entity(entity).state.fpHotdogOwner ~= nil and (Entity(entity).state.fpHotdogStock or 0) > 0
+                and not Entity(entity).state.fpHotdogVehicle
+        end,
+        onSelect = function(data)
+            local ok, err = lib.callback.await('fp_jobs:hotdog:buy', false, ObjToNet(data.entity))
+            if ok then notify('Enjoy your hotdog!', 'success') elseif err then notify(err, 'error') end
+        end,
+    },
+})
+
+-- unload from the vehicle itself (owner only)
+exports.ox_target:addGlobalVehicle({
+    {
+        name = 'fp_hotdog_unload_veh',
+        icon = 'fas fa-box-open',
+        label = 'Unload the hotdog stand',
+        distance = 3.5,
+        canInteract = function(entity)
+            local standNet = Entity(entity).state.fpHotdogStand
+            return stand ~= nil and standNet ~= nil and DoesEntityExist(stand) and ObjToNet(stand) == standNet
+        end,
+        onSelect = function(data)
+            unloadStand(data.entity)
+        end,
+    },
+})
+
+-- keep the stand attached while driving; put it on the ground if the vehicle disappears
+CreateThread(function()
+    while true do
+        Wait(1000)
+        if not stand or not DoesEntityExist(stand) then
+            loadedVeh = nil
+        else
+            local vehNet = Entity(stand).state.fpHotdogVehicle
+            if vehNet then
+                local veh = NetToVeh(vehNet)
+                if veh ~= 0 and DoesEntityExist(veh) then
+                    loadedVeh = veh
+                    if NetworkHasControlOfEntity(stand) and not IsEntityAttachedToEntity(stand, veh) then
+                        attachStandToVehicle(stand, veh)
+                    end
+                elseif NetworkHasControlOfEntity(stand) then
+                    lib.callback.await('fp_jobs:hotdog:vehicleLost', false)
+                    DetachEntity(stand, true, true)
+                    SetEntityCollision(stand, true, true)
+                    PlaceObjectOnGroundProperly(stand)
+                    FreezeEntityPosition(stand, true)
+                    loadedVeh = nil
+                    notify('The vehicle is gone. Your stand was placed on the ground.', 'error')
+                end
+            elseif loadedVeh then
+                loadedVeh = nil
+            end
+        end
+    end
+end)
+
+-- depot NPC: rent / return
+FpPedPoint('hotdog_depot', cfg.depotModel, cfg.depotPed, {
+    {
+        name = 'fp_hotdog_rent',
+        icon = 'fas fa-hotdog',
+        label = ('Rent a hotdog stand ($%d deposit)'):format(cfg.deposit),
+        distance = 2.5,
+        canInteract = function() return isVendor() and not stand end,
+        onSelect = function()
+            local ok, err = lib.callback.await('fp_jobs:hotdog:rent', false)
+            if not ok then return notify(err or 'Could not rent a stand.', 'error') end
+            spawnStand()
+            notify('Your stand is out front. Hold Left Alt on it to push it, load it into a pickup or van, cook, and open for business.', 'success')
+        end,
+    },
+    {
+        name = 'fp_hotdog_return',
+        icon = 'fas fa-rotate-left',
+        label = ('Return the stand (get $%d back)'):format(cfg.deposit),
+        distance = 2.5,
+        canInteract = function() return stand ~= nil end,
+        onSelect = function()
+            if pushing then stopPushing() end
+            if loadedVeh and DoesEntityExist(loadedVeh) then
+                return notify('Unload the stand before returning it.', 'error')
+            end
+            local ok, err = lib.callback.await('fp_jobs:hotdog:return', false)
+            if not ok then return notify(err or 'Could not return the stand.', 'error') end
+            resetLocal()
+            notify('Stand returned. Deposit refunded.', 'success')
+        end,
+    },
+    {
+        name = 'fp_hotdog_info',
+        icon = 'fas fa-circle-info',
+        label = 'How does this work?',
+        distance = 2.5,
+        canInteract = function() return not isVendor() end,
+        onSelect = function()
+            notify('Take the Hotdog Vendor job at City Hall, then come back to rent a stand.', 'inform')
+        end,
+    },
+}, 'WORLD_HUMAN_CLIPBOARD')
+
+CreateThread(function()
+    FpBlip(cfg.depotPed, 52, 5, 'Hotdog Stand Rental')
+end)
+
+AddEventHandler('onResourceStop', function(resource)
+    if resource ~= GetCurrentResourceName() then return end
+    if pushing then ClearPedTasks(cache.ped) end
+    lib.hideTextUI()
+end)
